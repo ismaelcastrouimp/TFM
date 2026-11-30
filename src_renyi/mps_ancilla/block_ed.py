@@ -232,7 +232,12 @@ def spectrum_obs(name, N, J=1.0, J2=0.5, Delta=1.0, rs=None, use_sym=True, verbo
 def mre_obs(ev, O, T, rs=None):
     """MRE a T con E, S2, F y C(r) = Σ_n p_n ⟨n|O_r|n⟩."""
     m = mre(ev, T)
-    p = np.maximum(m["c"] - np.asarray(ev), 0); p /= p.sum()
+    ev = np.asarray(ev)
+    if T <= 0:                                   # multiplete fundamental uniforme (igual que mre)
+        p = (ev - ev.min() < 1e-9 * max(1.0, abs(ev.min()))).astype(float)
+    else:
+        p = np.maximum(m["c"] - ev, 0)
+    p /= p.sum()
     m["C"] = [float(x) for x in O @ p]
     if rs is not None:
         m["rs"] = list(rs)
