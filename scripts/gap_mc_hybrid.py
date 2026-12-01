@@ -56,6 +56,7 @@ ap.add_argument("--clip", type=float, default=10.0); ap.add_argument("--ema", ty
 ap.add_argument("--e_chunk", type=int, default=128); ap.add_argument("--log_every", type=int, default=50)
 ap.add_argument("--eval_M", type=int, default=4096); ap.add_argument("--eval_batches", type=int, default=16)
 ap.add_argument("--max_hours", type=float, default=None)
+ap.add_argument("--exact_chunk", type=int, default=64, help="N <= 10: trozo de s en la F exacta (bajar si hay OOM con χ grande)")
 ap.add_argument("--spectra_dir", default="data/gap_arch/generic/spectra", help="caché de espectros por bloques")
 ap.add_argument("--exact_part", default="none", choices=["none", "E", "S2"])
 ap.add_argument("--p_chunks", type=int, default=1, help="pureza por trozos de s (mismo estimador: P̂ global fijo como den y base)")
@@ -70,6 +71,12 @@ ap.add_argument("--cmu", type=float, default=0.3, help="pest u1c: μ de la carga
 ap.add_argument("--ckap", type=float, default=0.5, help="pest u1c: κ de las componentes c = -1, 0, +1")
 ap.add_argument("--sz_label", type=int, default=0, help="1: etiqueta clásica de Sz en la ancilla (sz_label.py; ρ diagonal por bloques; solo j1j2/xxz y estimadores de sector)")
 ap.add_argument("--cv", type=int, default=0, help="variable de control en el score de t (purity_lowvar)")
+ap.add_argument("--sched", default="cosine", choices=["cosine", "const"], help="const: warmup lineal y lr constante")
+ap.add_argument("--b1", type=float, default=0.9, help="β1 de Adam")
+ap.add_argument("--emas", type=float, nargs="*", default=[], help="EMAs de parámetros extra (se guardan al final con F exacta)")
+ap.add_argument("--save_every", type=int, default=0, help="guardar params cada n pasos en <out_dir>/<label>_ckpt/")
+ap.add_argument("--save_state", default=None, help="al final: estado completo (params, Adam, EMAs, clave, paso) para --resume")
+ap.add_argument("--resume", default=None, help="continuar desde un --save_state (el paso sigue; --steps es el total)")
 ap.add_argument("--label", required=True); ap.add_argument("--out_dir", default="data/gap_arch/generic")
 a = ap.parse_args()
 
@@ -166,7 +173,7 @@ if N <= 10 or (ev is None and N <= 14):
     else:
         assert np.abs(np.linalg.eigvalsh(Hd) - ev).max() < 1e-8, "espectro por bloques != H densa"
     if N <= 10:
-        lossx = jax.jit(make_loss_fns(model, all_s, Hd, T, chunk=64)[0])
+        lossx = jax.jit(make_loss_fns(model, all_s, Hd, T, chunk=a.exact_chunk)[0])
         exact = lambda p: (lambda r: (float(r[0]), float(r[1][0]), float(r[1][1])))(lossx(p))
 if ev is not None:
     from src_renyi.mps_ancilla.block_ed import mre as mre_fn      # raíz de mínima F (puede haber varias)
@@ -230,13 +237,14 @@ def eval_batch(p, key):
     k1, k2 = jax.random.split(key)
     s = ev_sampler(p, k1)
     E = jnp.sum(jax.lax.map(lambda c: terms(p, c, 0.0, a.eval_M)[1], s.reshape(-1, ecv, N)))
-    t, lq = mix(p, s[: a.Mp], k2)
+    Mpe = min(a.Mp, a.eval_M)                            # Mp > eval_M: la pureza de la evaluación usa eval_M muestras
+    t, lq = mix(p, s[:Mpe], k2)
     if a.p_chunks == 1:
-        _, (P, _, _, _) = purity(p, s[: a.Mp], t, lq, a.K)
+        _, (P, _, _, _) = purity(p, s[:Mpe], t, lq, a.K)
     else:
-        nc = a.p_chunks; mc = a.Mp // nc
+        nc = min(a.p_chunks, Mpe); mc = Mpe // nc; assert Mpe % nc == 0
         P = jnp.mean(jax.lax.map(lambda c: purity(p, c[0], c[1], c[2], a.K)[1][0],
-                                 (s[: a.Mp].reshape(nc, mc, N), t.reshape(nc, mc * a.K, N), lq.reshape(nc, mc * a.K))))
+                                 (s[:Mpe].reshape(nc, mc, N), t.reshape(nc, mc * a.K, N), lq.reshape(nc, mc * a.K))))
     return E, P
 
 
@@ -252,23 +260,38 @@ def evaluate(p, seed):
 
 print(f"{tag}{a.model} N={N} T={T} chi={chi} arch={a.arch} n_params={count_params(params)} M={a.M} Mp={a.Mp} K={a.K} "
       f"steps={a.steps} lr={a.lr}  {jax.devices()}", flush=True)
-sched = optax.warmup_cosine_decay_schedule(0.0, a.lr, min(a.warmup, max(a.steps // 5, 1)), a.steps, a.lr * a.end_frac)
-tx = optax.chain(optax.clip_by_global_norm(a.clip), optax.adam(sched))
-opt = tx.init(params); ema = params; params0 = params
+if a.sched == "cosine":
+    sched = optax.warmup_cosine_decay_schedule(0.0, a.lr, min(a.warmup, max(a.steps // 5, 1)), a.steps, a.lr * a.end_frac)
+else:
+    sched = lambda c: a.lr * jnp.minimum(1.0, (c + 1) / max(a.warmup, 1))
+tx = optax.chain(optax.clip_by_global_norm(a.clip), optax.adam(sched, b1=a.b1))
+opt = tx.init(params); ema = params; params0 = params; emas = tuple(params for _ in a.emas)
+key = jax.random.PRNGKey(a.seed + 100); it0 = 0
+from flax import serialization
+if a.resume:
+    st = serialization.from_bytes(dict(params=params, opt=opt, ema=ema, params0=params0, key=key, it=0,
+                                       emas={str(d): params for d in a.emas}), open(a.resume, "rb").read())
+    params, opt, ema, params0, key, it0 = st["params"], st["opt"], st["ema"], st["params0"], st["key"], int(st["it"])
+    emas = tuple(st["emas"][str(d)] for d in a.emas)      # una EMA que no estaba en el estado arranca de los params actuales
+    print(f"{tag}resume: {a.resume} (paso {it0})", flush=True)
+ckdir = os.path.join(a.out_dir, f"{a.label}_ckpt")
 
 
 @jax.jit
-def update(p, opt, ema, g):
+def update(p, opt, ema, emas, g):
     u, opt = tx.update(g, opt, p); p = optax.apply_updates(p, u)
-    return p, opt, jax.tree_util.tree_map(lambda e, x: a.ema * e + (1 - a.ema) * x, ema, p)
+    upd = lambda d, e: jax.tree_util.tree_map(lambda x, y: d * x + (1 - d) * y, e, p)
+    return p, opt, upd(a.ema, ema), tuple(upd(d, e) for d, e in zip(a.emas, emas))
 
 
-key = jax.random.PRNGKey(a.seed + 100); hist = []
+hist = []; it = it0
 t0 = t_last = time.time()
-for it in range(1, a.steps + 1):
+for it in range(it0 + 1, a.steps + 1):
     key, k = jax.random.split(key)
     E, S2, g = grads(params, k)
-    params, opt, ema = update(params, opt, ema, g)
+    params, opt, ema, emas = update(params, opt, ema, emas, g)
+    if a.save_every and it % a.save_every == 0:
+        save_params(os.path.join(ckdir, f"p_{it:06d}.msgpack"), params)
     F = float(E) - T * float(S2); hist.append((float(E), float(S2), F))
     if it % a.log_every == 0 or it == 1:
         msg = f"{tag}{it:6d} {(time.time() - t_last) / (a.log_every if it > 1 else 1):.3f}s/paso | MC E={float(E):.4f} S2={float(S2):.4f} F={F:.4f}"
@@ -280,9 +303,17 @@ for it in range(1, a.steps + 1):
     if a.max_hours and time.time() - t0 > 3600 * a.max_hours:
         print(f"{tag}max_hours en el paso {it}", flush=True); break
 
-ema_hat = jax.tree_util.tree_map(lambda e, p0: (e - a.ema ** it * p0) / (1 - a.ema ** it), ema, params0)
+if a.save_state:
+    st = dict(params=params, opt=opt, ema=ema, params0=params0, key=key, it=it, emas={str(d): e for d, e in zip(a.emas, emas)})
+    os.makedirs(os.path.dirname(os.path.abspath(a.save_state)), exist_ok=True)
+    open(a.save_state, "wb").write(serialization.to_bytes(st)); print(f"{tag}estado guardado en {a.save_state}", flush=True)
+unbias = lambda d, e: jax.tree_util.tree_map(lambda x, p0: (x - d ** it * p0) / (1 - d ** it), e, params0)
+ema_hat = unbias(a.ema, ema)
 res = dict(args=vars(a), n_params=count_params(params), steps_done=it, time_s=time.time() - t0, ref=ref)
-for name, p in (("last", params), ("ema", ema_hat)):
+finals = [("last", params), ("ema", ema_hat)] + [(f"ema{d:g}", unbias(d, e)) for d, e in zip(a.emas, emas)]
+for name, p in finals:
+    save_params(os.path.join(a.out_dir, f"{a.label}_params{'' if name == 'last' else '_' + name}.msgpack"), p)
+for name, p in finals:
     r = evaluate(p, a.seed + 999); res[name] = r
     msg = f"{tag}FINAL {name}: E={r['E']:.5f}±{r['E_err']:.5f} S2={r['S2']:.5f}±{r['S2_err']:.5f} F={r['F']:.5f}"
     if ref:
@@ -291,7 +322,6 @@ for name, p in (("last", params), ("ema", ema_hat)):
         Fx, Ex, Sx = exact(p); r.update(F_ex=Fx, E_ex=Ex, S2_ex=Sx, dF_ex_per_site=(Fx - ref["F"]) / N)
         msg += f" | exacto F={Fx:.5f} E={Ex:.5f} S2={Sx:.5f} dF/N={(Fx - ref['F']) / N:+.6f}"
     print(msg, flush=True)
-    save_params(os.path.join(a.out_dir, f"{a.label}_params{'' if name == 'last' else '_ema'}.msgpack"), p)
 np.save(os.path.join(a.out_dir, f"{a.label}_hist.npy"), np.array(hist))
 json.dump(res, open(os.path.join(a.out_dir, f"{a.label}.json"), "w"), indent=1, default=float)
 print(f"{tag}guardado {a.out_dir}/{a.label}.json  ({(time.time() - t0) / 60:.1f} min)", flush=True)
