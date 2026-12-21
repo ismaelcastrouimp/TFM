@@ -79,7 +79,7 @@ def make_tsym_dX_beta_safe(model, chi, reps, nG):
     def dX(params, s, t, lq, K, key):
         wk, hterm, hval, w, wlogP = base(params, s, t, lq, K, key)
         x = hval; y = w
-        beta = sg(jnp.mean((x - x.mean()) * (y - y.mean())) / jnp.maximum(jnp.var(y), 1e-300))
+        beta = sg(jnp.mean((x - x.mean()) * (y - y.mean())) / jnp.maximum(jnp.var(y), jnp.finfo(y.dtype).tiny))  # 1e-300 is 0 in float32
         L = jnp.sum(sg(wk) * (hterm - beta * wlogP))
         V = sg(jnp.sum(wk * (hval - beta * w)))
         return L, V, beta
